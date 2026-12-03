@@ -426,7 +426,9 @@ fn cmake_cache_source_dir(cache_content: &str) -> Option<String> {
 // A path in a form that can be compared: without Windows' \\?\ prefix, with forward slashes and without a trailing
 // slash (and on Windows case-insensitive)
 fn normalise_source_dir(dir: &str) -> String {
-    let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir).replace('\\', "/");
+    // Slashes first, so that the extended-length prefix is removed however it is written (\\?\ or //?/)
+    let dir = dir.replace('\\', "/");
+    let dir = dir.strip_prefix("//?/").unwrap_or(&dir);
     let dir = dir.trim_end_matches('/');
     if cfg!(target_os = "windows") { dir.to_lowercase() } else { dir.to_string() }
 }
@@ -669,6 +671,8 @@ mod tests {
 
         // CMake writes forward slashes; a canonical Windows path has backslashes and the \\?\ prefix
         assert_eq!(normalise_source_dir(r"\\?\C:\Users\me\MyApp"), normalise_source_dir("C:/Users/me/MyApp"));
+        assert_eq!(normalise_source_dir("//?/C:/Users/me/MyApp"), normalise_source_dir("C:/Users/me/MyApp"));
+        assert_eq!(normalise_source_dir(r"C:\Users\me\MyApp\"), normalise_source_dir("C:/Users/me/MyApp"));
         assert_eq!(normalise_source_dir("/project/"), "/project");
     }
 
@@ -688,9 +692,9 @@ mod tests {
         assert!(source_folder_changed(app_str, "SysA", &canonical, "local", false));
         assert!(!source_folder_changed(app_str, "SysA", DOCKER_PROJECT_DIR, "Docker", false));
 
-        // Configured by a local build: the other way round
-        fs::write(build.join("CMakeCache.txt"),
-                    format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", canonical.replace('\\', "/"))).unwrap();
+        // Configured by a local build: the other way round (CMake writes forward slashes and no \\?\ prefix)
+        let cmake_form = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical).replace('\\', "/");
+        fs::write(build.join("CMakeCache.txt"), format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", cmake_form)).unwrap();
         assert!(!source_folder_changed(app_str, "SysA", &canonical, "local", false));
         assert!(source_folder_changed(app_str, "SysA", DOCKER_PROJECT_DIR, "Docker", false));
         let _ = fs::remove_dir_all(&app);
