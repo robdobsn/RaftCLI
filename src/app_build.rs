@@ -183,6 +183,10 @@ pub fn build_raft_app(build_sys_type: &Option<String>, clean: bool, clean_only: 
         if idf_version_changed(&sys_type, last_idf_version.as_deref(), &required_version.for_cmake(), delete_build_folder) {
             delete_build_folder = true;
         }
+        // The app folder is mounted at /project in the container
+        if source_folder_changed(&app_folder, &sys_type, DOCKER_PROJECT_DIR, "Docker", delete_build_folder) {
+            delete_build_folder = true;
+        }
         let result = build_with_docker(app_folder.clone(), sys_type.clone(), clean, clean_only,
                     delete_build_folder, &required_version, build_variant, &dev_libs.links);
         (result, "docker", None, false, required_version.for_cmake())
@@ -303,7 +307,7 @@ fn build_with_docker(project_dir: String, systype_name: String, clean: bool, cle
     let build_dir = format!("./build/{}", systype_name);
     let absolute_project_dir = fs::canonicalize(project_dir.clone())?;
     let docker_compatible_project_dir = convert_path_for_docker(absolute_project_dir);
-    let project_dir_full = format!("{}:/project", docker_compatible_project_dir?);
+    let project_dir_full = format!("{}:{}", docker_compatible_project_dir?, DOCKER_PROJECT_DIR);
 
     // Command sequence
     let mut command_sequence = String::new();
@@ -409,6 +413,43 @@ fn idf_version_changed(sys_type: &str, last_version: Option<&str>, version: &str
     }
 }
 
+// Where the app folder is mounted in the Docker build container
+const DOCKER_PROJECT_DIR: &str = "/project";
+
+// The source folder a CMake build folder was configured for (from the content of its CMakeCache.txt)
+fn cmake_cache_source_dir(cache_content: &str) -> Option<String> {
+    cache_content.lines()
+        .find_map(|line| line.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))
+        .map(|dir| dir.trim().to_string())
+}
+
+// A path in a form that can be compared: without Windows' \\?\ prefix, with forward slashes and without a trailing
+// slash (and on Windows case-insensitive)
+fn normalise_source_dir(dir: &str) -> String {
+    let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir).replace('\\', "/");
+    let dir = dir.trim_end_matches('/');
+    if cfg!(target_os = "windows") { dir.to_lowercase() } else { dir.to_string() }
+}
+
+// Was a SysType's build folder configured for a different source folder - which CMake refuses to use. This happens
+// when switching between Docker builds (the app is at /project in the container) and local builds, or when the app
+// folder has moved. Reported if the folder wasn't going to be deleted anyway.
+fn source_folder_changed(app_folder: &str, sys_type: &str, source_dir: &str, build_kind: &str, deleting_anyway: bool) -> bool {
+    let cache_path = Path::new(app_folder).join("build").join(sys_type).join("CMakeCache.txt");
+    let configured_dir = match fs::read_to_string(&cache_path).ok().as_deref().and_then(cmake_cache_source_dir) {
+        Some(dir) => dir,
+        None => return false,
+    };
+    if normalise_source_dir(&configured_dir) == normalise_source_dir(source_dir) {
+        return false;
+    }
+    if !deleting_anyway {
+        println!("The build folder for SysType {} was configured for the source folder {} and this {} build uses {} so it will be deleted",
+                    sys_type, configured_dir, build_kind, source_dir);
+    }
+    true
+}
+
 // Find the ESP-IDF to use for a local build
 fn find_esp_idf(required_version: &RequiredVersion, idf_options: &IdfBuildOptions, saved_explicit: Option<String>)
             -> Result<IdfInstall, std::io::Error> {
@@ -497,6 +538,9 @@ fn build_without_docker(project_dir: String, systype_name: String, clean: bool, 
     // Delete the build folder if required, or if it was configured with another version of the ESP-IDF
     let delete_build_folder = idf_version_changed(&systype_name, last_idf_version, &version_for_cmake, delete_build_folder)
                 || delete_build_folder;
+    let local_source_dir = fs::canonicalize(&project_dir)?.to_string_lossy().to_string();
+    let delete_build_folder = source_folder_changed(&project_dir, &systype_name, &local_source_dir, "local",
+                delete_build_folder) || delete_build_folder;
     if delete_build_folder {
         let build_dir_full = format!("{}/{}", project_dir.clone(), build_dir);
         if Path::new(&build_dir_full).exists() {
@@ -612,6 +656,44 @@ mod tests {
             .env("GIT_COMMITTER_EMAIL", "t@t")
             .stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success();
         assert!(ok, "git {:?} failed", args);
+    }
+
+    #[test]
+    fn build_folder_source_dir_from_cmake_cache() {
+        let cache = "# This is the CMakeCache file.\nCMAKE_BUILD_TYPE:STRING=\n\
+                     CMAKE_HOME_DIRECTORY:INTERNAL=/home/me/MyApp\nCMAKE_INSTALL_PREFIX:PATH=/usr/local\n";
+        assert_eq!(cmake_cache_source_dir(cache).as_deref(), Some("/home/me/MyApp"));
+        assert_eq!(cmake_cache_source_dir("CMAKE_HOME_DIRECTORY:INTERNAL=C:/Users/me/MyApp\r\n").as_deref(),
+                    Some("C:/Users/me/MyApp"));
+        assert_eq!(cmake_cache_source_dir("CMAKE_BUILD_TYPE:STRING=\n"), None);
+
+        // CMake writes forward slashes; a canonical Windows path has backslashes and the \\?\ prefix
+        assert_eq!(normalise_source_dir(r"\\?\C:\Users\me\MyApp"), normalise_source_dir("C:/Users/me/MyApp"));
+        assert_eq!(normalise_source_dir("/project/"), "/project");
+    }
+
+    #[test]
+    fn build_folder_deleted_when_source_dir_changes() {
+        let app = temp_dir("source_dir");
+        let app_str = app.to_str().unwrap();
+        let canonical = fs::canonicalize(&app).unwrap().to_string_lossy().to_string();
+
+        // No build folder (or no cache) - nothing to delete
+        assert!(!source_folder_changed(app_str, "SysA", &canonical, "local", false));
+
+        // Configured by a Docker build: a local build can't use it, a Docker build can
+        let build = app.join("build").join("SysA");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("CMakeCache.txt"), "CMAKE_HOME_DIRECTORY:INTERNAL=/project\n").unwrap();
+        assert!(source_folder_changed(app_str, "SysA", &canonical, "local", false));
+        assert!(!source_folder_changed(app_str, "SysA", DOCKER_PROJECT_DIR, "Docker", false));
+
+        // Configured by a local build: the other way round
+        fs::write(build.join("CMakeCache.txt"),
+                    format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", canonical.replace('\\', "/"))).unwrap();
+        assert!(!source_folder_changed(app_str, "SysA", &canonical, "local", false));
+        assert!(source_folder_changed(app_str, "SysA", DOCKER_PROJECT_DIR, "Docker", false));
+        let _ = fs::remove_dir_all(&app);
     }
 
     #[test]
