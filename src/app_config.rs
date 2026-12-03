@@ -1179,11 +1179,11 @@ mod tests {
         assert_eq!(parse_features_cmake_version(&sys_type), Ok(None));
         assert!(sys_type.contains("# set(ESP_IDF_VERSION \"6.1\")"));
 
-        // The Dockerfile takes the version as a build-arg placeholder (so raft build can override it) whose
-        // default is the same version as features.cmake, with the "v" prefix the espressif/idf image tag needs
+        // The Dockerfile takes the version as a build-arg placeholder (which raft build supplies) with no default,
+        // so that features.cmake is the only place the version is set
         let dockerfile = render(include_str!("../raft_templates/Dockerfile"));
-        assert_eq!(classify_dockerfile(Some(&dockerfile)), DockerfileKind::Placeholder { default_tag: Some("v6.1".to_string()) });
-        assert!(dockerfile.contains("ARG ESP_IDF_VERSION=v6.1"));
+        assert_eq!(classify_dockerfile(Some(&dockerfile)), DockerfileKind::Placeholder { default_tag: None });
+        assert!(dockerfile.starts_with("# check=skip=InvalidDefaultArgInFrom"));
         assert!(dockerfile.contains("FROM espressif/idf:${ESP_IDF_VERSION}"));
     }
 

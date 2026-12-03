@@ -1,9 +1,8 @@
-# The ESP-IDF version is normally set by ESP_IDF_VERSION in systypes/Common/features.cmake (and can be
-# overridden for a SysType in systypes/<SysType>/features.cmake) and is supplied as a build-arg when the
-# image is built by "raft build", which overrides the default below.
-# The default (set by "raft new" to match features.cmake) lets "docker build" work standalone and keeps
-# Docker's InvalidDefaultArgInFrom lint quiet.
-ARG ESP_IDF_VERSION=v{{esp_idf_version}}
+# check=skip=InvalidDefaultArgInFrom
+# The ESP-IDF version is set only by ESP_IDF_VERSION in systypes/Common/features.cmake (or for one SysType in
+# systypes/<SysType>/features.cmake). "raft build" supplies it as a build-arg, so there is deliberately no default
+# here (hence the check skipped above): a plain "docker build" needs --build-arg ESP_IDF_VERSION=v<version>.
+ARG ESP_IDF_VERSION
 FROM espressif/idf:${ESP_IDF_VERSION}
 WORKDIR /project
 # Install dependencies required for Node.js install
