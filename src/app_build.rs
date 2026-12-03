@@ -85,14 +85,10 @@ pub fn build_raft_app(build_sys_type: &Option<String>, clean: bool, clean_only: 
     // Flags indicating the build folder should be deleted
     let mut delete_build_folder = clean || clean_only;
 
-    // A build folder configured with one version of the ESP-IDF can't be used with another
-    if let Some(last_version) = build_info.idf_versions.get(&sys_type) {
-        if *last_version != required_version.for_cmake() && !delete_build_folder {
-            println!("The build folder for SysType {} was built with ESP-IDF {} and {} is now required so it will be deleted",
-                        sys_type, last_version, required_version.for_cmake());
-            delete_build_folder = true;
-        }
-    }
+    // A build folder configured with one version of the ESP-IDF can't be used with another - checked against the
+    // version that will be used, once it is known (for a local build the ESP-IDF found may not be the required
+    // version if one was specified with the -e option)
+    let last_idf_version = build_info.idf_versions.get(&sys_type).cloned();
 
     // Libraries used from raftdevlibs - a broken link is an error (the build would otherwise quietly use the
     // remote library) and a change to which libraries are local needs a new build folder as CMake doesn't notice it
@@ -156,7 +152,7 @@ pub fn build_raft_app(build_sys_type: &Option<String>, clean: bool, clean_only: 
     }
 
     // Handle building with or without docker
-    let (build_result, actual_build_method, actual_idf_path, idf_path_was_explicit) =
+    let (build_result, actual_build_method, actual_idf_path, idf_path_was_explicit, built_idf_version) =
         if idf_options.use_local_idf || (idf_options.idf_path_or_name.is_some() && !force_docker)
                     || no_docker || (!docker_ok && !force_docker) {
         // (specifying an ESP-IDF with the -e option implies a local build)
@@ -166,9 +162,10 @@ pub fn build_raft_app(build_sys_type: &Option<String>, clean: bool, clean_only: 
 
         // Build without docker
         let result = build_without_docker(app_folder.clone(), sys_type.clone(), clean, clean_only,
-                    delete_build_folder, &required_version, build_variant, &idf_options, saved_explicit.clone());
+                    delete_build_folder, last_idf_version.as_deref(), &required_version, build_variant, &idf_options,
+                    saved_explicit.clone());
         match result {
-            Ok((output, install)) => {
+            Ok((output, install, built_version)) => {
                 // The -e option (or a saved -e option which was used) is remembered for the next build
                 let (path_to_save, explicit) = if let Some(ref explicit) = idf_options.idf_path_or_name {
                     (Some(explicit.clone()), true)
@@ -177,15 +174,18 @@ pub fn build_raft_app(build_sys_type: &Option<String>, clean: bool, clean_only: 
                 } else {
                     (Some(install.idf_path.to_string_lossy().to_string()), false)
                 };
-                (Ok(output), "local_idf", path_to_save, explicit)
+                (Ok(output), "local_idf", path_to_save, explicit, built_version)
             }
-            Err(e) => (Err(e), "local_idf", None, false)
+            Err(e) => (Err(e), "local_idf", None, false, String::new())
         }
     } else if docker_ok {
-        // Build with docker
+        // Build with docker (always the required version)
+        if idf_version_changed(&sys_type, last_idf_version.as_deref(), &required_version.for_cmake(), delete_build_folder) {
+            delete_build_folder = true;
+        }
         let result = build_with_docker(app_folder.clone(), sys_type.clone(), clean, clean_only,
                     delete_build_folder, &required_version, build_variant, &dev_libs.links);
-        (result, "docker", None, false)
+        (result, "docker", None, false, required_version.for_cmake())
     } else
     {
         // Docker was explicitly requested (via flag/env var) but is not available.
@@ -197,7 +197,7 @@ pub fn build_raft_app(build_sys_type: &Option<String>, clean: bool, clean_only: 
             std::io::ErrorKind::Other,
             "Docker is not available (see message above)",
         ));
-        (result, "unknown", None, false)
+        (result, "unknown", None, false, String::new())
     };
 
     // If the build failed, return the error
@@ -210,7 +210,8 @@ pub fn build_raft_app(build_sys_type: &Option<String>, clean: bool, clean_only: 
     let mut local_libs_built = HashMap::new();
     let mut build_variants = HashMap::new();
     if !clean_only {
-        idf_versions.insert(sys_type.clone(), required_version.for_cmake());
+        // The version actually built with (which decides whether the build folder can be reused next time)
+        idf_versions.insert(sys_type.clone(), built_idf_version);
         local_libs_built.insert(sys_type.clone(), local_libs);
         build_variants.insert(sys_type.clone(), build_variant.to_string());
     }
@@ -393,6 +394,21 @@ fn build_with_docker(project_dir: String, systype_name: String, clean: bool, cle
     }
 }
 
+// Has the ESP-IDF version a SysType's build folder was configured with changed (reported if the folder wasn't
+// going to be deleted anyway)
+fn idf_version_changed(sys_type: &str, last_version: Option<&str>, version: &str, deleting_anyway: bool) -> bool {
+    match last_version {
+        Some(last_version) if last_version != version => {
+            if !deleting_anyway {
+                println!("The build folder for SysType {} was built with ESP-IDF {} and {} is now being used so it will be deleted",
+                            sys_type, last_version, version);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 // Find the ESP-IDF to use for a local build
 fn find_esp_idf(required_version: &RequiredVersion, idf_options: &IdfBuildOptions, saved_explicit: Option<String>)
             -> Result<IdfInstall, std::io::Error> {
@@ -418,6 +434,13 @@ fn find_esp_idf(required_version: &RequiredVersion, idf_options: &IdfBuildOption
         is_windows,
     });
 
+    // A saved -e option of another version (or that no longer exists) isn't used, and is forgotten after the build
+    if let (Some(saved), Ok(install)) = (saved_explicit.as_deref(), &locate_result) {
+        if idf_options.idf_path_or_name.is_none() && install.kind != IdfKind::ActiveEnv && !install.origin.contains("saved") {
+            println!("The ESP-IDF {} (from an earlier -e option) isn't ESP-IDF {} (or no longer exists) so it isn't used", saved, required_version.as_written);
+        }
+    }
+
     locate_result.map_err(|e| {
         let mut message = e.message.clone();
         if idf_options.idf_path_or_name.is_some() && e.found.is_empty() {
@@ -442,8 +465,8 @@ fn find_esp_idf(required_version: &RequiredVersion, idf_options: &IdfBuildOption
 
 // Build without docker
 fn build_without_docker(project_dir: String, systype_name: String, clean: bool, clean_only: bool,
-    delete_build_folder: bool, required_version: &RequiredVersion, build_variant: &str, idf_options: &IdfBuildOptions,
-    saved_explicit: Option<String>) -> Result<(String, IdfInstall), std::io::Error> {
+    delete_build_folder: bool, last_idf_version: Option<&str>, required_version: &RequiredVersion, build_variant: &str,
+    idf_options: &IdfBuildOptions, saved_explicit: Option<String>) -> Result<(String, IdfInstall, String), std::io::Error> {
 
     // Debug
     println!(
@@ -455,14 +478,6 @@ fn build_without_docker(project_dir: String, systype_name: String, clean: bool, 
 
     // Folders
     let build_dir = format!("build/{}", systype_name);
-
-    // Delete build folder if required
-    if delete_build_folder {
-        let build_dir_full = format!("{}/{}", project_dir.clone(), build_dir);
-        if Path::new(&build_dir_full).exists() {
-            fs::remove_dir_all(&build_dir_full)?;
-        }
-    }
 
     // Find the ESP-IDF to use
     let install = find_esp_idf(required_version, idf_options, saved_explicit)?;
@@ -479,6 +494,16 @@ fn build_without_docker(project_dir: String, systype_name: String, clean: bool, 
         }
     }
 
+    // Delete the build folder if required, or if it was configured with another version of the ESP-IDF
+    let delete_build_folder = idf_version_changed(&systype_name, last_idf_version, &version_for_cmake, delete_build_folder)
+                || delete_build_folder;
+    if delete_build_folder {
+        let build_dir_full = format!("{}/{}", project_dir.clone(), build_dir);
+        if Path::new(&build_dir_full).exists() {
+            fs::remove_dir_all(&build_dir_full)?;
+        }
+    }
+
     // Get the environment and the command needed to run idf.py
     let run_setup = esp_idf::prepare_idf_run(&install).map_err(|e| {
         let hint = match install.kind {
@@ -488,7 +513,7 @@ fn build_without_docker(project_dir: String, systype_name: String, clean: bool, 
         io::Error::new(io::ErrorKind::Other, format!("{}{}", e, hint))
     })?;
     let mut idf_env_vars_to_add = run_setup.env_vars;
-    idf_env_vars_to_add.insert(esp_idf::RAFT_ESP_IDF_VERSION_ENV.to_string(), version_for_cmake);
+    idf_env_vars_to_add.insert(esp_idf::RAFT_ESP_IDF_VERSION_ENV.to_string(), version_for_cmake.clone());
     idf_env_vars_to_add.insert(RAFT_BUILD_VARIANT_ENV.to_string(), build_variant.to_string());
 
     // IDF args in a vector of Strings
@@ -507,7 +532,7 @@ fn build_without_docker(project_dir: String, systype_name: String, clean: bool, 
                 &run_setup.env_vars_to_remove) {
         Ok((output, success_flag)) => {
             if success_flag {
-                Ok((output, install)) // Return the output directly
+                Ok((output, install, version_for_cmake)) // Return the output directly
             } else {
                 // If the command executed but failed, provide detailed feedback
                 eprintln!("idf.py build executed but failed: {}", output);

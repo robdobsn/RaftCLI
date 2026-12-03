@@ -593,10 +593,14 @@ pub fn locate_esp_idf(inputs: &LocatorInputs) -> Result<IdfInstall, LocateError>
         }
     }
 
-    // 3. Explicit path saved from a previous build
+    // 3. Explicit path saved from a previous build - only if it is the required version (or its version can't be
+    // read), like the active environment, so that the version set in features.cmake decides once it changes
     if let Some(saved) = inputs.saved_explicit {
         if let Some(install) = try_explicit(saved, "path saved from a previous build", &mut found) {
-            return Ok(install);
+            if install.version.map_or(true, |v| required.matches(&v)) {
+                return Ok(install);
+            }
+            found.push(install);
         }
     }
 
@@ -1331,11 +1335,33 @@ mod tests {
         assert_eq!((install.idf_path, install.kind), (active.clone(), IdfKind::Legacy));
 
         // A matching active environment is preferred to a saved path, a saved path is preferred to searching
-        let install = machine.locate("6.0.2", None, Some(other.to_str().unwrap()), Some(active.to_str().unwrap()), None).unwrap();
+        let copy = machine.add_legacy("esp-idf-v6.0.2-copy", (6, 0, 2));
+        let install = machine.locate("6.0.2", None, Some(copy.to_str().unwrap()), Some(active.to_str().unwrap()), None).unwrap();
         assert_eq!(install.kind, IdfKind::ActiveEnv);
-        let install = machine.locate("6.0.2", None, Some(other.to_str().unwrap()), None, None).unwrap();
+        let install = machine.locate("6.0.2", None, Some(copy.to_str().unwrap()), None, None).unwrap();
+        assert_eq!(install.idf_path, copy);
+        let install = machine.locate("5.4.2", None, Some(other.to_str().unwrap()), None, None).unwrap();
         assert_eq!(install.idf_path, other);
         assert!(install.origin.contains("saved"));
+
+        // A saved path of another version isn't used: the required version is searched for (a saved -e option
+        // mustn't override a change of the version in features.cmake)
+        let install = machine.locate("6.0.2", None, Some(other.to_str().unwrap()), None, None).unwrap();
+        assert_eq!(install.idf_path, active);
+        assert!(!install.origin.contains("saved"));
+
+        // ... and if the required version isn't found the saved one is listed with the others
+        let err = machine.locate("6.1.1", None, Some(other.to_str().unwrap()), None, None).unwrap_err();
+        assert!(err.found.iter().any(|i| i.idf_path == other && i.origin.contains("saved")));
+
+        // A saved EIM name of another version isn't used either
+        let eim_610 = machine.add_eim("v6.1", (6, 1, 0), None);
+        let eim_611 = machine.add_eim("v6.1.1", (6, 1, 1), None);
+        let manifest = manifest_of(vec![eim_610, eim_611], None);
+        let install = machine.locate("6.1.1", None, Some("v6.1"), None, Some(&manifest)).unwrap();
+        assert!(is_eim_named(&install, "v6.1.1"));
+        let install = machine.locate("6.1.0", None, Some("v6.1"), None, Some(&manifest)).unwrap();
+        assert!(is_eim_named(&install, "v6.1") && install.origin.contains("saved"));
 
         // A saved path which no longer exists is ignored
         let install = machine.locate("6.0.2", None, Some("/no/longer/here"), None, None).unwrap();
