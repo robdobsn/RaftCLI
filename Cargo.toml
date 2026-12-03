@@ -37,9 +37,9 @@ crossbeam = "0.8.4"
 tungstenite = "0.30.0"
 wildmatch = "2.3.4"
 which = "8.0.0"
-evalexpr = "13.1.0"
+evalexpr = "14.0.0"
 dirs = "7.0.0"
-nix = { version = "0.31", features = ["user", "term", "poll"] }
+nix = { version = "0.32", features = ["user", "term", "poll"] }
 # BLE (the ble feature): btleplug is async, run on its own tokio runtime thread (src/link/ble.rs)
 btleplug = { version = "0.13.5", optional = true }
 tokio = { version = "1", features = ["rt", "time", "sync", "macros"], optional = true }
@@ -54,7 +54,7 @@ ble = ["dep:btleplug", "dep:tokio", "dep:futures", "dep:uuid", "dep:ctrlc"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_System_Threading"] }
-junction = "1"
+junction = "2"
 
 # btleplug's WinRT backend can't discover the characteristics of a Raft device's service without opening it first
 # (devdocs/fs-over-serial-ws-ble-plan.md §6.5, finding 1). Until that fix is released upstream, use the fork with it
